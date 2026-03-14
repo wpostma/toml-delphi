@@ -176,7 +176,11 @@ begin
     while Idx <= Length(S) do
     begin
       C := S[Idx];
-      if CharInSet(C, CharSetIllegalStr + ['\']) then
+      // Characters that need escaping: illegal control chars, backslash,
+      // and double-quote (which would terminate the string prematurely).
+      // Without '"' here, a value like  "one"  writes as  ""one""  which
+      // the parser reads as empty-string + bare-key + empty-string.
+      if CharInSet(C, CharSetIllegalStr + ['\', '"']) then
       begin
         ResultBuilder.Append(Copy(S, SeqStart, Idx - SeqStart));
         if CharInSet(C, CharSetEscapedChars) then
@@ -291,92 +295,214 @@ end;
 class procedure TTOMLWriterImpl.GenTableChunks(Table: TJSONObject;
   const Ctx: TContext; Name: string; InsideAot: Boolean;
   TextWriter: TTextWriter);
+// ---------------------------------------------------------------------------
+// Emit a TJSONObject as TOML table content.
+//
+//   Name      -- dotted path for this table ('' = root document)
+//   InsideAot -- true when this table is an element of an array-of-tables
+//
+// TOML scoping rule: once a [header] is emitted, every key=value line that
+// follows belongs to that header -- until another header appears.  So we
+// MUST write all literal (non-table) pairs BEFORE recursing into subtables
+// or array-of-tables.  The old code processed pairs in declaration order,
+// which caused subtable contents and later siblings to merge incorrectly.
+//
+// Example of the bug this two-pass design fixes:
+//
+//   JSON input:
+//     { "fruit": { "apple": { "smooth": true }, "orange": 2 } }
+//
+//   WRONG (old single-pass -- orange lands under [fruit.apple]):
+//     [fruit]
+//     [fruit.apple]
+//     smooth = true
+//     orange = 2          <-- parser reads this as fruit.apple.orange
+//
+//   CORRECT (two-pass -- literals first, then subtables):
+//     [fruit]
+//     orange = 2          <-- belongs to [fruit]
+//
+//     [fruit.apple]
+//     smooth = true       <-- belongs to [fruit.apple]
+//
+// Another bug this fixes -- array-of-tables at root alongside a table:
+//
+//   JSON input:
+//     { "owner": { "name": "admin" }, "servers": [{"ip":"10.0.0.1"}] }
+//
+//   WRONG (old code -- servers written inside [owner] scope):
+//     [owner]
+//     name = "admin"
+//     servers = [{ ip = "10.0.0.1" }]   <-- parsed as owner.servers
+//
+//   CORRECT (two-pass -- aot emitted at correct scope):
+//     [owner]
+//     name = "admin"
+//
+//     [[servers]]
+//     ip = "10.0.0.1"
+// ---------------------------------------------------------------------------
 var
-  Yielded: Boolean;
-  JustWroteHeader: Boolean;
   Pair: TJSONPair;
   Arr: TJSONArray;
   KeyPart, DisplayName: string;
   I, J: Integer;
-  HasLiterals, HasArrayOfTables: Boolean;
+  HasLiterals, HasSubtables, HasArrayOfTables: Boolean;
+  Yielded: Boolean;
 begin
-  Yielded := False;
-  JustWroteHeader := False;
+  // --- Classify every pair into: literal, subtable, or array-of-tables ---
+
   HasLiterals := False;
+  HasSubtables := False;
   HasArrayOfTables := False;
 
-  // Check if the table has literals or arrays of tables
   for I := 0 to Table.Count - 1 do
   begin
     Pair := Table.Pairs[I];
-    if not (Pair.JsonValue is TJSONObject) and not IsArrayOfTables(Pair.JsonValue) then
-      HasLiterals := True
+    if Pair.JsonValue is TJSONNull then
+      Continue
+    else if Pair.JsonValue is TJSONObject then
+      HasSubtables := True
     else if IsArrayOfTables(Pair.JsonValue) then
-      HasArrayOfTables := True;
+      HasArrayOfTables := True
+    else
+      HasLiterals := True;
   end;
 
-  // Write header for non-root tables with literals, arrays of tables, or empty tables
-  if (InsideAot) or ((Name <> '') and (HasLiterals or HasArrayOfTables or (Table.Count = 0))) then
+  // --- Emit the table/aot header if needed ---
+  //
+  // A header is needed when:
+  //   - We are inside an array-of-tables ([[name]])
+  //   - This is a named (non-root) table that has its own literals,
+  //     its own array-of-tables, or is completely empty
+  //
+  // A table that contains ONLY subtables (no literals, no aot, not empty)
+  // does not get a header -- its subtables will emit [name.sub] directly.
+
+  Yielded := False;
+
+  if (InsideAot) or
+     ((Name <> '') and (HasLiterals or HasArrayOfTables or (Table.Count = 0))) then
   begin
-    if Yielded then
-      TextWriter.WriteLine;
     Yielded := True;
-    JustWroteHeader := True;
     if InsideAot then
       TextWriter.WriteLine('[[' + Name + ']]')
     else
       TextWriter.WriteLine('[' + Name + ']');
   end;
 
-  // Process each pair in order
+  // === PASS 1: Emit all literal (non-table, non-aot) pairs ===
+  //
+  // These key=value lines belong to the current [header].  They MUST appear
+  // before any subtable headers, otherwise the TOML parser would assign
+  // them to the wrong table.
+  //
+  // Example -- for { "answer": 42, "more": [1,2], "sub": {"x":1} }
+  //   Pass 1 writes:    answer = 42
+  //                     more = [1, 2]
+  //   Pass 2 writes:    [name.sub]
+  //                     x = 1
+
   for I := 0 to Table.Count - 1 do
   begin
     Pair := Table.Pairs[I];
     if Pair.JsonValue is TJSONNull then
       Continue;
+    if (Pair.JsonValue is TJSONObject) or IsArrayOfTables(Pair.JsonValue) then
+      Continue;  // handled in pass 2 and pass 3
+
+    Yielded := True;
+    KeyPart := FormatKeyPart(Pair.JsonString.Value);
+    TextWriter.WriteLine(KeyPart + ' = ' + FormatLiteral(Pair.JsonValue, Ctx));
+  end;
+
+  // === PASS 2: Recurse into subtables (TJSONObject children) ===
+  //
+  // Each subtable becomes a [name.key] header (or is header-less if it
+  // contains only further subtables).  A blank line separates each from
+  // the preceding content for readability.
+
+  for I := 0 to Table.Count - 1 do
+  begin
+    Pair := Table.Pairs[I];
+    if not (Pair.JsonValue is TJSONObject) then
+      Continue;
+
     KeyPart := FormatKeyPart(Pair.JsonString.Value);
     if Name <> '' then
       DisplayName := Name + '.' + KeyPart
     else
       DisplayName := KeyPart;
 
-    if Pair.JsonValue is TJSONObject then
+    if Yielded then
+      TextWriter.WriteLine;  // blank line before subtable
+    Yielded := True;
+
+    GenTableChunks(TJSONObject(Pair.JsonValue), Ctx, DisplayName, False, TextWriter);
+  end;
+
+  // === PASS 3: Emit array-of-tables ===
+  //
+  // Each element of an array-of-tables is emitted as a [[name.key]] block.
+  // Small inline tables may be emitted as a single key = [{...}, ...] line
+  // if they fit within MAX_LINE_LENGTH.
+  //
+  // Example -- for root-level { "servers": [{"ip":"10.0.0.1"},{"ip":"10.0.0.2"}] }
+  //   [[servers]]
+  //   ip = "10.0.0.1"
+  //
+  //   [[servers]]
+  //   ip = "10.0.0.2"
+
+  for I := 0 to Table.Count - 1 do
+  begin
+    Pair := Table.Pairs[I];
+    if not IsArrayOfTables(Pair.JsonValue) then
+      Continue;
+
+    KeyPart := FormatKeyPart(Pair.JsonString.Value);
+    if Name <> '' then
+      DisplayName := Name + '.' + KeyPart
+    else
+      DisplayName := KeyPart;
+
+    Arr := TJSONArray(Pair.JsonValue);
+
+    // Inline format (key = [{ ... }, { ... }]) is ONLY safe when no [table]
+    // or [[aot]] header has been emitted for this table or its subtables.
+    // If any subtable header was written, the TOML parser would interpret
+    // the inline line as belonging to the LAST emitted header, not to us.
+    //
+    // Example of when inline is safe (no subtables, aot is the only content):
+    //   data = [{ x = 1 }, { x = 2 }]
+    //
+    // Example of when inline is WRONG (subtable header precedes the aot):
+    //   [owner]               <-- header was emitted
+    //   name = "admin"
+    //   servers = [{ ip = "10.0.0.1" }]   <-- parser reads as owner.servers!
+    //
+    // So: only use inline when there are no subtables that would have
+    // emitted headers before us.  HasSubtables is our signal.
+
+    if (not HasSubtables) and (Arr.Count > 0) and
+       IsSuitableInlineTable(TJSONObject(Arr.Items[0]), Ctx) then
     begin
-      if I > 0 then
+      // Safe to use inline: key = [{ ... }, ...]
+      if Yielded then
         TextWriter.WriteLine;
-      GenTableChunks(TJSONObject(Pair.JsonValue), Ctx, DisplayName, False, TextWriter);
-    end
-    else if IsArrayOfTables(Pair.JsonValue) then
-    begin
-      if I > 0 then
-        TextWriter.WriteLine;
-      Arr := TJSONArray(Pair.JsonValue);
-      for J := 0 to Arr.Count - 1 do
-      begin
-        if IsSuitableInlineTable(TJSONObject(Arr.Items[J]), Ctx) then
-        begin
-          if Yielded and not JustWroteHeader then
-            TextWriter.WriteLine;
-          Yielded := True;
-          JustWroteHeader := False;
-          TextWriter.WriteLine(KeyPart + ' = ' + FormatLiteral(Pair.JsonValue, Ctx));
-          Break;
-        end
-        else
-        begin
-          if Yielded and not JustWroteHeader then
-            TextWriter.WriteLine;
-          Yielded := True;
-          JustWroteHeader := False;
-          GenTableChunks(TJSONObject(Arr.Items[J]), Ctx, DisplayName, True, TextWriter);
-        end;
-      end;
+      Yielded := True;
+      TextWriter.WriteLine(KeyPart + ' = ' + FormatLiteral(Pair.JsonValue, Ctx));
     end
     else
     begin
-      Yielded := True;
-      JustWroteHeader := False;
-      TextWriter.WriteLine(KeyPart + ' = ' + FormatLiteral(Pair.JsonValue, Ctx));
+      // Emit each element as a [[section]] block
+      for J := 0 to Arr.Count - 1 do
+      begin
+        if Yielded then
+          TextWriter.WriteLine;
+        Yielded := True;
+        GenTableChunks(TJSONObject(Arr.Items[J]), Ctx, DisplayName, True, TextWriter);
+      end;
     end;
   end;
 end;
