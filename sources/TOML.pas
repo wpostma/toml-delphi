@@ -71,8 +71,27 @@ begin
 end;
 
 class function TJSONObjectHelper.FromTOML(Contents: TBytes): TJSONObject;
+var
+  Encoding: TEncoding;
+  PreambleSize: Integer;
+  Text: string;
+  UTF8Bytes: TBytes;
 begin
-  Result := TTOMLParser.TOMLToJson(Contents);
+  // Detect encoding from BOM, transcode to UTF-8 if needed
+  Encoding := nil;
+  PreambleSize := TEncoding.GetBufferEncoding(Contents, Encoding, TEncoding.UTF8);
+  if (Encoding = TEncoding.UTF8) and (PreambleSize = 0) then
+  begin
+    // Already UTF-8, no BOM — pass through directly
+    Result := TTOMLParser.TOMLToJson(Contents);
+  end
+  else
+  begin
+    // Has a BOM or is non-UTF8 — decode to string, re-encode as UTF-8 without BOM
+    Text := Encoding.GetString(Contents, PreambleSize, Length(Contents) - PreambleSize);
+    UTF8Bytes := TEncoding.UTF8.GetBytes(Text);
+    Result := TTOMLParser.TOMLToJson(UTF8Bytes);
+  end;
 end;
 
 class function TJSONObjectHelper.FromTOML(Stream: TStream): TJSONObject;

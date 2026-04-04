@@ -1,5 +1,6 @@
 ﻿{$APPTYPE CONSOLE}
 
+
 // EXTENDED Test suite
 program Tests;
 uses
@@ -15,6 +16,13 @@ uses
   TOML.Support in '..\sources\TOML.Support.pas',
   TOML in '..\sources\TOML.pas',
   TOML.Writer in '..\sources\TOML.Writer.pas';
+
+var
+  BasePath: string;
+  GExitCode:Integer;
+  GWaitFlag:Boolean;
+  GVerbose: Boolean;  // --verbose: show every test result, not just failures
+  XFailed, Succeeded, Failed, Completed: Integer;
 
 function FindPairByName(Obj: TJSONObject; const Name: string): TJSONPair;
 // Look up a pair by exact key name using linear scan.
@@ -120,9 +128,6 @@ begin
 end;
 
 
-var
-  BasePath: string;
-  GVerbose: Boolean;  // --verbose: show every test result, not just failures
 
 procedure PrintUsage;
 begin
@@ -131,6 +136,7 @@ begin
   WriteLn('Options:');
   WriteLn('  --verbose   Show every test result (default: only failures + summary)');
   WriteLn('  --help      Show this help message and exit');
+  WriteLn('  --wait      Do readln before exiting');
   WriteLn;
   WriteLn('Runs the TOML parser, writer, and round-trip test suites.');
   WriteLn('Requires the toml-test submodule (git submodule update --init).');
@@ -140,9 +146,13 @@ procedure ParseCommandLine;
 var
   I: Integer;
 begin
+  GWaitFlag := false;
   GVerbose := False;
   for I := 1 to ParamCount do
   begin
+    if SameText(ParamStr(I), '--wait') or SameText(ParamStr(I), '-w') then
+      GWaitFlag := True
+    else
     if SameText(ParamStr(I), '--verbose') or SameText(ParamStr(I), '-v') then
       GVerbose := True
     else if SameText(ParamStr(I), '--help') or SameText(ParamStr(I), '-h') then
@@ -182,7 +192,7 @@ var
   Files: Tarray<string>;
   Name, Parentdir, Path: string;
   Doc: TJSONObject;
-  Succeeded, Failed, Completed: Integer;
+
   FileInfo: string;
   Counter:Integer;
   Skip :integer;
@@ -656,7 +666,6 @@ var
   Path, Name, ParentDir, FileInfo: string;
   Json1, Json2: TJSONObject;
   TomlOutput: string;
-  Succeeded, Failed, XFailed, Completed: Integer;
   XFails: TStringList;
 begin
   Dir := ExpandFileName(Dir);
@@ -665,10 +674,7 @@ begin
   XFails := LoadXFailList(
     TPath.Combine(TPath.GetDirectoryName(ParamStr(0)), 'xfail-roundtrip.txt'));
 
-  Succeeded := 0;
-  Failed := 0;
-  XFailed := 0;
-  Completed := 0;
+
 
   for Path in Files do
   begin
@@ -730,19 +736,6 @@ begin
     Json1.Free;
     Json2.Free;
   end;
-
-  WriteLn;
-  Write(Format('Round-trip: Completed: %d, Succeeded: %d', [Completed, Succeeded]));
-  if XFailed > 0 then
-    Write(Format(', XFail: %d', [XFailed]));
-  if Failed > 0 then
-    Write(Format(', FAILED: %d', [Failed]));
-  WriteLn;
-  if Failed = 0 then
-    WriteLn(#$2713' All round-trip tests passed! (excluding expected failures)')
-  else
-    WriteLn(Format(#$2716' %d unexpected failure(s)', [Failed]));
-  WriteLn;
   XFails.Free;
 end;
 
@@ -774,6 +767,11 @@ begin
   SetConsoleOutputCP(CP_UTF8);
   ParseCommandLine;
 
+  Succeeded := 0;
+  Failed := 0;
+  Completed := 0;
+
+
 //  TestSerializer;
 //  Readln;
 //  Exit;
@@ -803,19 +801,39 @@ begin
 
     if Assigned(CompatibleTests) then
           FreeAndNil(CompatibleTests);
+
+    WriteLn;
+    Write(Format('Round-trip: Completed: %d, Succeeded: %d', [Completed, Succeeded]));
+    if XFailed > 0 then
+      Write(Format(', XFail: %d', [XFailed]));
+    if Failed > 0 then
+      Write(Format(', FAILED: %d', [Failed]));
+    WriteLn;
+    if Failed = 0 then
+      WriteLn(#$2713' All round-trip tests passed! (excluding expected failures)')
+    else
+      WriteLn(Format(#$2716' %d unexpected failure(s)', [Failed]));
+    WriteLn;
+
+
   end
   else
   begin
      WriteLn('INVALID SETUP. Tests can''t run. Test data missing. Maybe run git submodules update --init ');
 
-
+     GExitCode := 10;
 //git submodule update --init --recursive
 //Submodule 'tests/toml-test' (https://github.com/toml-lang/toml-test.git) registered for path 'tests/toml-test'
 //Cloning into 'C:/vsdev/LLMExploration_warpexpert/WarpExpert/ThirdParty/toml-delphi/tests/toml-test'...
 //Submodule path 'tests/toml-test': checked out '1a46f02e4671af9df8d8743999ca01e723d244c8'
 
+
+
   end;
 
 
-  ReadLn;
+  if GWaitFlag then
+    ReadLn;
+
+  ExitCode := GExitCode;
 end.
